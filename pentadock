@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+#
+# Pentadock - Pentesting Labs on Docker
+# Author: @Faysal Ferdous
+#
+
+set -euo pipefail
+
+APP_NAME="Pentadock"
+APP_TAGLINE="Pentesting labs on Docker"
+AUTHOR="@Faysal Ferdous"
+PENTADOCK_PREFIX="pentadock-"
+PENTADOCK_RAW_URL="https://raw.githubusercontent.com/faysalferdous/pentadock/main/pentadock"
+
+# Colors
+BOLD="\033[1m"
+DIM="\033[2m"
+RESET="\033[0m"
+RED="\033[31m"
+GREEN="\033[32m"
+YELLOW="\033[33m"
+BLUE="\033[34m"
+CYAN="\033[36m"
+
+banner() {
+  cat << "EOF"
+██████╗ ███████╗███╗   ██╗████████╗ █████╗ ██████╗  ██████╗  ██████╗██╗  ██╗
+██╔══██╗██╔════╝████╗  ██║╚══██╔══╝██╔══██╗██╔══██╗██╔═══██╗██╔════╝██║ ██╔╝
+██████╔╝█████╗  ██╔██╗ ██║   ██║   ███████║██████╔╝██║   ██║██║     █████╔╝ 
+██╔══██╗██╔══╝  ██║╚██╗██║   ██║   ██╔══██║██╔══██╗██║   ██║██║     ██╔═██╗ 
+██║  ██║███████╗██║ ╚████║   ██║   ██║  ██║██║  ██║╚██████╔╝╚██████╗██║  ██╗
+╚═╝  ╚═╝╚══════╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝  ╚═════╝╚═╝  ╚═╝
+EOF
+  echo -e "${BOLD}${APP_NAME}${RESET} - ${APP_TAGLINE}"
+  echo -e "Author: ${CYAN}${AUTHOR}${RESET}"
+  echo
+}
+
+info()  { echo -e "${BLUE}[i]${RESET} $*"; }
+ok()    { echo -e "${GREEN}[✔]${RESET} $*"; }
+warn()  { echo -e "${YELLOW}[!]${RESET} $*"; }
+err()   { echo -e "${RED}[x]${RESET} $*" >&2; }
+
+usage() {
+  banner
+  cat << EOF
+${BOLD}Usage:${RESET}
+  pentadock <command>
+
+${BOLD}Commands:${RESET}
+  kali        Enter or create a Kali-based lab
+  parrot      Enter or create a Parrot Security-based lab
+  blackarch   Enter or create a BlackArch-based lab
+  list        Show all Pentadock environments
+  remove      Interactively remove a Pentadock environment
+  update      Auto-update Pentadock from GitHub
+  help        Show this help message
+
+${BOLD}Examples:${RESET}
+  pentadock kali
+  pentadock list
+  pentadock update
+EOF
+}
+
+need_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    err "Required command '$1' is not installed."
+    exit 1
+  fi
+}
+
+ensure_distrobox() {
+  if command -v distrobox >/dev/null 2>&1; then
+    return
+  fi
+  warn "distrobox not found. Installing..."
+  if command -v curl >/dev/null 2>&1; then
+    curl -s https://raw.githubusercontent.com/89luca89/distrobox/main/install | sudo sh
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO- https://raw.githubusercontent.com/89luca89/distrobox/main/install | sudo sh
+  else
+    err "Neither curl nor wget is available. Install one of them and retry."
+    exit 1
+  fi
+  ok "distrobox installed."
+}
+
+ensure_docker() {
+  if command -v docker >/dev/null 2>&1; then
+    return
+  fi
+  err "Docker (or compatible container runtime) is required for Pentadock."
+  echo "Please install Docker and try again."
+  exit 1
+}
+
+image_for() {
+  case "$1" in
+    kali)      echo "kalilinux/kali-rolling" ;;
+    parrot)    echo "parrotsec/security"    ;;
+    blackarch) echo "blackarchlinux/blackarch" ;;
+    *) return 1 ;;
+  esac
+}
+
+env_name() {
+  echo "${PENTADOCK_PREFIX}$1"
+}
+
+env_exists() {
+  local name="$1"
+  distrobox list --no-color 2>/dev/null | awk 'NR>1 {print $1}' | grep -Fxq "$name"
+}
+
+create_env() {
+  local distro="$1"
+  local name
+  name="$(env_name "$distro")"
+  local image
+  image="$(image_for "$distro")"
+
+  info "Preparing new ${distro} environment: ${BOLD}${name}${RESET}"
+  info "Base image: ${image}"
+  echo
+
+  read -rp "$(echo -e "${CYAN}Create this environment now? [y/N]: ${RESET}")" ans
+  if [[ ! "${ans:-}" =~ ^[Yy]$ ]]; then
+    warn "Creation aborted."
+    exit 0
+  fi
+
+  read -rp "$(echo -e "${CYAN}Enable NVIDIA GPU support if available? [y/N]: ${RESET}")" gpu
+  local extra_flags=()
+  if [[ "${gpu:-}" =~ ^[Yy]$ ]]; then
+    extra_flags+=(--nvidia)
+  fi
+
+  info "Creating container ${name}..."
+  distrobox create "${extra_flags[@]}" -n "${name}" -i "${image}"
+  ok "Environment created: ${name}"
+}
+
+enter_env() {
+  local distro="$1"
+  local name
+  name="$(env_name "$distro")"
+
+  ensure_distrobox
+  ensure_docker
+
+  if ! env_exists "${name}"; then
+    create_env "${distro}"
+  fi
+
+  info "Entering ${BOLD}${name}${RESET} ..."
+  distrobox enter "${name}"
+}
+
+list_envs() {
+  ensure_distrobox
+  echo
+  echo -e "${BOLD}Pentadock environments:${RESET}"
+  local rows
+  rows=$(distrobox list --no-color 2>/dev/null | awk 'NR>1 {print $1}' | grep "^${PENTADOCK_PREFIX}" || true)
+  if [[ -z "${rows}" ]]; then
+    echo " (none yet)"
+    return
+  fi
+  while IFS= read -r name; do
+    local short="${name#${PENTADOCK_PREFIX}}"
+    printf " %-10s %s%s%s\n" "${short}" "[" "${name}" "]"
+  done <<< "${rows}"
+}
+
+remove_env() {
+  ensure_distrobox
+  local rows
+  rows=$(distrobox list --no-color 2>/dev/null | awk 'NR>1 {print $1}' | grep "^${PENTADOCK_PREFIX}" || true)
+  if [[ -z "${rows}" ]]; then
+    warn "No Pentadock environments to remove."
+    return
+  fi
+
+  echo
+  echo -e "${BOLD}Select an environment to remove:${RESET}"
+  local i=1
+  local names=()
+  while IFS= read -r name; do
+    names+=("$name")
+    local short="${name#${PENTADOCK_PREFIX}}"
+    printf " [%d] %-10s (%s)\n" "$i" "${short}" "${name}"
+    ((i++))
+  done <<< "${rows}"
+
+  echo
+  read -rp "Enter number to remove (or empty to cancel): " choice
+  if [[ -z "${choice:-}" ]]; then
+    warn "Cancelled."
+    return
+  fi
+  if ! [[ "${choice}" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#names[@]} )); then
+    err "Invalid selection."
+    return
+  fi
+
+  local target="${names[choice-1]}"
+  echo
+  read -rp "Really delete ${target}? This cannot be undone. [y/N]: " confirm
+  if [[ ! "${confirm:-}" =~ ^[Yy]$ ]]; then
+    warn "Cancelled."
+    return
+  fi
+
+  info "Removing ${target} ..."
+  distrobox rm "${target}"
+  ok "Removed ${target}."
+}
+
+update_pentadock() {
+  info "Updating Pentadock from GitHub..."
+  need_cmd curl || need_cmd wget
+
+  local tmp
+  tmp="$(mktemp)"
+
+  if command -v curl >/dev/null 2>&1; then
+    if ! curl -fsSL "${PENTADOCK_RAW_URL}" -o "${tmp}"; then
+      err "Failed to download latest Pentadock script via curl."
+      rm -f "${tmp}"
+      exit 1
+    fi
+  else
+    if ! wget -qO "${tmp}" "${PENTADOCK_RAW_URL}"; then
+      err "Failed to download latest Pentadock script via wget."
+      rm -f "${tmp}"
+      exit 1
+    fi
+  fi
+
+  chmod +x "${tmp}"
+  local target
+  target="$(command -v pentadock || echo "/usr/local/bin/pentadock")"
+
+  warn "This will replace: ${target}"
+  read -rp "Proceed with update? [y/N]: " ans
+  if [[ ! "${ans:-}" =~ ^[Yy]$ ]]; then
+    warn "Update cancelled."
+    rm -f "${tmp}"
+    exit 0
+  fi
+
+  if [[ -w "${target}" ]]; then
+    mv "${tmp}" "${target}"
+  else
+    sudo mv "${tmp}" "${target}"
+  fi
+
+  ok "Pentadock updated successfully."
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+
+  case "${cmd}" in
+    kali)
+      banner
+      enter_env "kali"
+      ;;
+    parrot)
+      banner
+      enter_env "parrot"
+      ;;
+    blackarch)
+      banner
+      enter_env "blackarch"
+      ;;
+    list)
+      banner
+      list_envs
+      ;;
+    remove)
+      banner
+      remove_env
+      ;;
+    update)
+      banner
+      update_pentadock
+      ;;
+    help|--help|-h)
+      usage
+      ;;
+    *)
+      err "Unknown command: ${cmd}"
+      echo
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
